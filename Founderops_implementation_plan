@@ -1,0 +1,289 @@
+# Founder Intelligence Engine — Implementation Plan
+
+> **Goal:** Build the ingestion → filtering → extraction → linking → prompt pipeline that converts raw activity from connected tools into structured `FounderMemory` records.
+
+## Important Context
+
+This is a **standalone repo** being built in `C:\Users\JAY\.gemini\antigravity-ide\scratch\founder-engine`. It will be integrated into the main FounderOps codebase later. That means:
+
+- Stubs for `db.ts`, `ai.ts`, and `env.ts` — real implementations are in the main repo
+- Relative imports everywhere (no `~/` aliases)
+- pgvector linker is stubbed with a TODO
+- The schemas and formats provided are **examples** — the engine is built to be adaptable, not hardcoded to a single shape
+
+---
+
+## User Review Required
+
+> [!IMPORTANT]
+> **Adaptability vs. Specificity:** You mentioned the format/schema examples are just examples and the engine should adapt. I'm designing the engine with:
+> - A generic `RawEvent` interface that any source can populate
+> - A configurable extraction prompt that can be updated without code changes (stored as a template string)
+> - Type-safe but extensible `details` payloads using discriminated unions with a fallback
+> - Source adapters behind a common `SourceAdapter` interface so new sources can be added by implementing one function
+>
+> This means the engine won't break if Composio tool names change, new memory types are added, or the details payload shape evolves.
+
+> [!WARNING]
+> **Stub Boundaries:** The stubs I'll create (`db.ts`, `ai.ts`, `env.ts`) export the right shapes but do nothing real. When merging into the main repo, these files get **deleted** and replaced by the real implementations. All engine code imports from these stubs via relative paths, so the merge is just: delete stubs → update import paths.
+
+## Open Questions
+
+1. **Rate limiting on Composio tools:** Should the ingestion adapters have any throttle/delay between tool calls, or can we fire all sources in parallel? (Current plan: parallel via `Promise.allSettled`, no throttle)
+2. **Maximum batch size for the LLM signal filter:** The plan batches borderline messages into one LLM call. Is there a token/message limit on the NIM endpoint we should respect? (Current plan: batch up to 20 messages per call)
+3. **The user mentioned uploading the exact Prisma model, AI client signature, and test instanceId.** I'll build with flexible stubs now and note exactly where these plug in, so you can drop them in later.
+
+---
+
+## Proposed Changes
+
+### Project Scaffolding
+
+Summary: Initialize the standalone project with `tsconfig.json`, `package.json`, and the full directory structure.
+
+#### [NEW] [package.json](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/package.json)
+- TypeScript project with `tsx` for running, `typescript` for types
+- Dependencies: `@prisma/client` (stubbed), `zod` for runtime validation
+- Scripts: `build`, `dev`, `typecheck`
+
+#### [NEW] [tsconfig.json](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/tsconfig.json)
+- Strict mode, ES2022 target, Node16 module resolution
+- No path aliases (relative imports only)
+
+---
+
+### Stubs (Standalone Development)
+
+Summary: Minimal stubs that mirror the real implementations' export shapes.
+
+#### [NEW] [src/server/clients/db.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/server/clients/db.ts)
+- Exports a `db` object typed as a basic Prisma client
+- `db.founderMemory.create()`, `.findFirst()`, `.findMany()`, `.update()` — all stubbed
+- Uses a `PrismaClient`-like interface so the engine code compiles
+
+#### [NEW] [src/server/clients/ai.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/server/clients/ai.ts)
+- Exports `callLLM(systemPrompt: string, userPrompt: string): Promise<string>` — a fetch wrapper to the NIM endpoint
+- Exports `callTool(toolName: string, args: Record<string, unknown>): Promise<unknown>` — for Composio tool calls
+- Both are stubbed: `callLLM` returns `"[]"`, `callTool` returns `{}`
+
+#### [NEW] [src/env.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/env.ts)
+- Exports typed env vars: `NIM_API_URL`, `NIM_API_KEY`, `DATABASE_URL`, `COMPOSIO_API_KEY`
+- Reads from `process.env` with type assertions and defaults
+
+---
+
+### Engine Core Types
+
+#### [NEW] [src/founderops/engine/types.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/types.ts)
+
+Defines all shared interfaces:
+
+| Type | Purpose |
+|------|---------|
+| `SourceName` | Union type for all source identifiers (extensible) |
+| `MemoryType` | `"Decision" \| "Commitment" \| "Blocker" \| "Metric"` |
+| `RawEvent` | Normalized event from any source adapter |
+| `ExtractedRecord` | Discriminated union of all memory types with their details |
+| `IngestionResult` | Stats returned by the orchestrator |
+| `SourceAdapter` | Interface: `(instanceId: string) => Promise<RawEvent[]>` |
+
+Key design: `ExtractedRecord` uses a discriminated union on `type` field, but also has a `Record<string, unknown>` escape hatch in `details` so new fields don't break the engine.
+
+---
+
+### Module 1: Multi-Source Ingestion (`src/founderops/engine/ingest/`)
+
+Summary: One adapter per source, all behind the `SourceAdapter` interface. Each adapter calls a Composio tool, normalizes to `RawEvent`, and deduplicates via `messageId`.
+
+#### [NEW] [ingest/gmail.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/ingest/gmail.ts)
+- Calls `GMAIL_FETCH_EMAILS` via `callTool()`
+- Fetches last 20 emails, checks `messageId` against DB for dedup
+- Normalizes: `author` = sender, `content` = subject + body (first 1000 chars), `occurredAt` = email date
+- Wraps in try/catch, returns empty array on failure
+
+#### [NEW] [ingest/slack.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/ingest/slack.ts)
+- Calls `SLACK_LIST_MESSAGES`
+- Fetches last 24h of messages
+- Dedup via messageId
+- Normalizes: `author` = username, `content` = message text
+
+#### [NEW] [ingest/notion.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/ingest/notion.ts)
+- Calls `NOTION_SEARCH_PAGES`
+- Fetches pages updated in last 24h
+- Normalizes: `author` = last editor, `content` = title + first 500 chars
+
+#### [NEW] [ingest/calendar.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/ingest/calendar.ts)
+- Calls `GOOGLECALENDAR_FIND_EVENT`
+- Fetches events from today ± 1 day
+- Normalizes: `author` = organizer, `content` = title + description
+
+#### [NEW] [ingest/stripe.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/ingest/stripe.ts)
+- Calls `STRIPE_LIST_EVENTS`
+- Fetches recent charge/subscription events
+- Normalizes: `author` = "Stripe", `content` = event description with amounts
+
+#### [NEW] [ingest/index.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/ingest/index.ts)
+- `ingestAll()` runs all adapters via `Promise.allSettled()`
+- Logs per-source success/failure
+- Returns flattened `RawEvent[]`
+- **Adapter registry pattern:** adapters are registered in a map, so adding a new source = adding one entry
+
+---
+
+### Module 2: Signal Filter
+
+#### [NEW] [src/founderops/engine/signal-filter.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/signal-filter.ts)
+
+Two-pass filtering:
+
+**Pass 1 — Heuristic (free, instant):**
+- DROP: messages < 15 words with no signal keywords, pure emoji/reactions, known newsletter domains, standup bot patterns
+- KEEP: contains signal keywords (decided, blocked, MRR, revenue, deadline, etc.), Stripe events, messages > 200 words with question marks
+- BORDERLINE: everything else (50-200 words, ambiguous)
+
+**Pass 2 — LLM batch (cheap, one call):**
+- Batch all borderline messages into a single prompt
+- LLM returns `["signal", "noise", "signal", ...]` — a JSON array matching input order
+- Parse and merge with Pass 1 results
+
+Design: Keyword lists are defined as constants at the top of the file, easy to extend without touching logic.
+
+---
+
+### Module 3: Structured Extraction Engine
+
+#### [NEW] [src/founderops/engine/extractor.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/extractor.ts)
+
+- Takes a `RawEvent` + `instanceId`
+- Calls LLM with the structured extraction system prompt
+- Injects today's date into the prompt so relative dates ("tomorrow") resolve correctly
+- Parses response as JSON array
+- Validates each record with a `validateRecord()` function (checks required fields per type)
+- For each valid record, calls `db.founderMemory.create()` with the correct `details` payload
+- Returns array of created record IDs
+- **`buildDetails()`** helper maps extracted fields into the correct `details` shape per type
+- **Graceful degradation:** if JSON parse fails, attempts to extract JSON from markdown code fences, then gives up and logs
+
+---
+
+### Module 4: Record Linker
+
+#### [NEW] [src/founderops/engine/linker.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/linker.ts)
+
+- **Stubbed for standalone:** The pgvector semantic similarity queries are replaced with a TODO comment and the function returns immediately
+- The function signature and linking logic structure are fully written out in comments
+- When pgvector is available, uncomment and wire up:
+  1. Blocker → Decision linking (similarity > 0.75)
+  2. Metric → Decision linking (similarity > 0.7, within 7 days)
+  3. Commitment → source linking (keyword match)
+  4. Temporal clustering (same source + same day + overlapping keywords)
+- **Temporal clustering** is implemented even without pgvector — it uses keyword overlap from titles
+
+---
+
+### Module 5: Opinionated Prompt Engine (`src/founderops/engine/prompts/`)
+
+#### [NEW] [prompts/daily-brief.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/prompts/daily-brief.ts)
+- Queries last 24h of `founder_memory`
+- Groups by type
+- Sends grouped context to LLM with the daily brief system prompt
+- Returns markdown string
+
+#### [NEW] [prompts/weekly-review.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/prompts/weekly-review.ts)
+- Same pattern, 7-day window
+- Different prompt template for weekly analysis
+
+#### [NEW] [prompts/decision-recovery.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/prompts/decision-recovery.ts)
+- Takes a question string
+- Searches `founder_memory` for relevant decisions (keyword search for now, semantic when pgvector available)
+- Fetches linked records via `relatedIds`
+- Calls LLM with context + question
+- Returns cited answer
+
+---
+
+### Module 6: Orchestrator
+
+#### [NEW] [src/founderops/engine/orchestrator.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/orchestrator.ts)
+
+- `runIngestionCycle(instanceId)` — the main entry point
+- Chains: ingest → filter → extract → link
+- Each step is wrapped in try/catch
+- Collects per-step metrics (counts and errors)
+- Logs a summary at the end
+- Returns `IngestionResult` stats object
+
+---
+
+### Module 7: API Routes
+
+#### [NEW] [src/app/api/founderops/engine/ingest/route.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/app/api/founderops/engine/ingest/route.ts)
+- `POST` handler
+- Validates request body (instanceId)
+- Calls `runIngestionCycle()`
+- Returns stats JSON
+
+#### [NEW] [src/app/api/founderops/engine/brief/route.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/app/api/founderops/engine/brief/route.ts)
+- `POST` handler
+- Calls `generateDailyBrief()`
+- Returns `{ brief: string }`
+
+#### [NEW] [src/app/api/founderops/engine/weekly/route.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/app/api/founderops/engine/weekly/route.ts)
+- `POST` handler
+- Calls `generateWeeklyReview()`
+- Returns `{ review: string }`
+
+> [!NOTE]
+> Auth is stubbed — extracts `instanceId` from request body. In the main repo, this will use the session middleware.
+
+---
+
+### Module 8: Scheduler
+
+#### [NEW] [src/founderops/engine/scheduler.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/scheduler.ts)
+
+- Exports cron expression constants
+- Exports a `ScheduleConfig` type mapping cron → handler
+- TrustClaw scheduler will import these and register them
+
+---
+
+### Engine Index
+
+#### [NEW] [src/founderops/engine/index.ts](file:///C:/Users/JAY/.gemini/antigravity-ide/scratch/founder-engine/src/founderops/engine/index.ts)
+
+- Re-exports all public APIs from all modules
+- Single import point for the rest of the codebase
+
+---
+
+## Verification Plan
+
+### Automated Tests
+
+Since this is standalone with stubs, the primary verification is **TypeScript compilation**:
+
+```bash
+npx tsc --noEmit
+```
+
+This ensures:
+- All types are consistent
+- All imports resolve
+- No `any` leaks
+- The `details` payloads match the discriminated union
+
+### Manual Verification
+
+- Review every file for correct import paths (relative, no `~/`)
+- Verify every `db.founderMemory` call includes `instanceId` in the `where` clause
+- Verify every adapter wraps in try/catch and returns `[]` on failure
+- Verify the extraction prompt produces valid JSON for sample inputs
+- Verify the signal filter keywords cover the examples in the spec
+
+### Integration Readiness Checklist
+
+- [ ] All stubs (`db.ts`, `ai.ts`, `env.ts`) can be swapped with real implementations by changing import paths only
+- [ ] No hardcoded Composio tool names — they're constants in each adapter, easy to update
+- [ ] No hardcoded memory types — the `MemoryType` union is the single source of truth
+- [ ] `details` payloads are built via `buildDetails()` helper, not inline
